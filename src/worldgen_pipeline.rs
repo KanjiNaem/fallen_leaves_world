@@ -75,6 +75,49 @@ pub struct HexWorldPipelineRenderStruct {
     pub global_noise_data: Vec<f32>,
 }
 
+fn write_noise_and_neighbors(
+    global_noise_data: &mut [f32],
+    cell_unit_sphere_pos: &[f32],
+    neighbor_ids: &mut [i32],
+    neighbor_cnt: &mut [u8],
+    ws: i32,
+    hex_tile_count: i32,
+    master_seed: u64,
+    world_height: f32,
+    world_noise_preset: simplex_noise::NoiseParamsPresetVals,
+    start_idx_pure_noise: i32,
+    end_idx_pure_noise: i32,
+    start_idx_height_adj_noise: i32,
+    end_idx_height_adj_noise: i32,
+) {
+    rayon::join(
+        || {
+            simplex_noise::gen_continent_field(
+                global_noise_data,
+                cell_unit_sphere_pos,
+                ws,
+                master_seed,
+                0.0,
+                world_height,
+                world_noise_preset,
+                start_idx_pure_noise,
+                end_idx_pure_noise,
+                start_idx_height_adj_noise,
+                end_idx_height_adj_noise,
+            );
+        },
+        || {
+            helpers::gen_neighbor_id_and_cnt_data(
+                neighbor_ids,
+                neighbor_cnt,
+                cell_unit_sphere_pos,
+                hex_tile_count,
+                ws,
+            );
+        },
+    );
+}
+
 pub fn gen_hex_world_pipeline_pure_struct(
     ws: i32,
     world_height: f32,
@@ -91,12 +134,16 @@ pub fn gen_hex_world_pipeline_pure_struct(
 
     let mut cell_unit_sphere_pos: Vec<f32> = vec![0.0; (3 * hex_tile_count) as usize];
     helpers::gen_cell_unit_sphere_pos_data(&mut cell_unit_sphere_pos, hex_tile_count, ws);
-    simplex_noise::gen_continent_field(
+    let mut neighbor_ids: Vec<i32> = vec![-1; (6 * hex_tile_count) as usize];
+    let mut neighbor_cnt: Vec<u8> = vec![0; hex_tile_count as usize];
+    write_noise_and_neighbors(
         &mut global_noise_data,
         &cell_unit_sphere_pos,
+        &mut neighbor_ids,
+        &mut neighbor_cnt,
         ws,
+        hex_tile_count,
         master_seed,
-        0.0,
         world_height,
         world_noise_preset,
         start_idx_pure_noise,
@@ -104,20 +151,6 @@ pub fn gen_hex_world_pipeline_pure_struct(
         start_idx_height_adj_noise,
         end_idx_height_adj_noise,
     );
-
-    // println!("{:?}",cell_unit_sphere_pos);
-
-    let mut neighbor_ids: Vec<i32> = vec![-1; (6 * hex_tile_count) as usize];
-    let mut neighbor_cnt: Vec<u8> = vec![0; hex_tile_count as usize];
-    helpers::gen_neighbor_id_and_cnt_data(
-        &mut neighbor_ids,
-        &mut neighbor_cnt,
-        &cell_unit_sphere_pos,
-        hex_tile_count,
-        ws,
-    );
-    // println!("{:?}",neighbor_ids);
-    // println!("{:?}",neighbor_cnt);
 
     let n = hex_tile_count;
     HexWorldPipelinePureStruct {
@@ -153,12 +186,16 @@ pub fn gen_hex_world_pipeline_render_struct(
 
     let mut cell_unit_sphere_pos: Vec<f32> = vec![0.0; (3 * hex_tile_count) as usize];
     helpers::gen_cell_unit_sphere_pos_data(&mut cell_unit_sphere_pos, hex_tile_count, ws);
-    simplex_noise::gen_continent_field(
+    let mut neighbor_ids: Vec<i32> = vec![-1; (6 * hex_tile_count) as usize];
+    let mut neighbor_cnt: Vec<u8> = vec![0; hex_tile_count as usize];
+    write_noise_and_neighbors(
         &mut global_noise_data,
         &cell_unit_sphere_pos,
+        &mut neighbor_ids,
+        &mut neighbor_cnt,
         ws,
+        hex_tile_count,
         master_seed,
-        0.0,
         world_height,
         world_noise_preset,
         start_idx_pure_noise,
@@ -166,19 +203,6 @@ pub fn gen_hex_world_pipeline_render_struct(
         start_idx_height_adj_noise,
         end_idx_height_adj_noise,
     );
-    // println!("{:?}",cell_unit_sphere_pos);
-
-    let mut neighbor_ids: Vec<i32> = vec![-1; (6 * hex_tile_count) as usize];
-    let mut neighbor_cnt: Vec<u8> = vec![0; hex_tile_count as usize];
-    helpers::gen_neighbor_id_and_cnt_data(
-        &mut neighbor_ids,
-        &mut neighbor_cnt,
-        &cell_unit_sphere_pos,
-        hex_tile_count,
-        ws,
-    );
-    // println!("{:?}",neighbor_ids);
-    // println!("{:?}",neighbor_cnt);
 
     let mut hex_verts: Vec<f32> = vec![0.0; (7 * 3 * hex_tile_count) as usize];
     let mut norm_height: Vec<f32> = vec![0.0; (7 * hex_tile_count) as usize];

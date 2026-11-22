@@ -1,5 +1,9 @@
-use crate::{clcg_seed_gen::Clcg};
+use crate::clcg_seed_gen::Clcg;
 use core::panic;
+use rayon::prelude::*;
+
+// 64 f32 = four cache lines
+const CELL_CHUNK: usize = 64;
 
 const SKEW_3D: f32 = 1.0 / 3.0;
 const UNSKEW_3D: f32 = 1.0 / 6.0;
@@ -92,7 +96,7 @@ pub fn build_noise_params_preset(preset: NoiseParamsPresetVals) -> NoiseParams {
             warp_frequency: 0.8,
             warp_amplitude: 1.2,
             height_exponent: 1.7,
-        }
+        },
     }
 }
 
@@ -193,29 +197,35 @@ pub fn gen_octaved_simplex(
     let octaves = octaves.max(0) as usize;
     let warp_seeds = take_seeds(&mut rng_from_seed, warp_octaves * 3);
     let octave_seeds = take_seeds(&mut rng_from_seed, octaves);
-
-    for idx in 0..n_cells {
-        let o = (idx * 3) as usize;
-        let data_entry_pos = data_start_idx + idx;
-        if data_entry_pos > data_end_idx {
-            // not sure aboout using a panic here, however if this fucks up everything is fucked up either way so might as well kill it here!
-            panic!(
-                "gen_octaved_simplex tried to enter data at pos: {}, when it should only enter data until pos: {}",
-                data_entry_pos, data_end_idx
-            );
-        }
-        let (px, py, pz) = warped_unit(
-            pos[o],
-            pos[o + 1],
-            pos[o + 2],
-            &warp_seeds,
-            warp_octaves,
-            warp_frequency,
-            warp_amplitude,
+    let n = n_cells as usize;
+    let start = data_start_idx as usize;
+    let end = data_end_idx as usize;
+    if n == 0 || start + n - 1 > end || start + n > data.len() {
+        panic!(
+            "gen_octaved_simplex tried to enter data at pos: {}, when it should only enter data until pos: {}",
+            start + n.saturating_sub(1),
+            data_end_idx
         );
-        data[data_entry_pos as usize] +=
-            fbm_at(px, py, pz, frequency, attenuation, amplitude, &octave_seeds);
     }
+    let out = &mut data[start..start + n];
+
+    out.par_chunks_mut(CELL_CHUNK)
+        .zip(pos.par_chunks(CELL_CHUNK * 3))
+        .for_each(|(out_chunk, pos_chunk)| {
+            for (i, sample) in out_chunk.iter_mut().enumerate() {
+                let o = i * 3;
+                let (px, py, pz) = warped_unit(
+                    pos_chunk[o],
+                    pos_chunk[o + 1],
+                    pos_chunk[o + 2],
+                    &warp_seeds,
+                    warp_octaves,
+                    warp_frequency,
+                    warp_amplitude,
+                );
+                *sample += fbm_at(px, py, pz, frequency, attenuation, amplitude, &octave_seeds);
+            }
+        });
     ()
 }
 
@@ -269,56 +279,135 @@ pub fn gen_continent_field(
     let mid_max = fbm_max_amp(mid_seeds.len() as i32, 1.0, continent_attenuation).max(1.0e-5);
     let detail_max = fbm_max_amp(detail_octaves, 1.0, detail_attenuation).max(1.0e-5);
     let span = world_height - lo;
+    let n = n_cells as usize;
+    let (pure, height) =
+        pure_and_height_spans(data, pure_start, pure_end, height_start, height_end, n);
+    let args = ContinentChunk {
+        warp_seeds: &warp_seeds,
+        warp_octaves,
+        warp_frequency,
+        warp_amplitude,
+        broad_seeds,
+        mid_seeds,
+        detail_seeds: &detail_seeds,
+        continent_frequency,
+        continent_attenuation,
+        continent_gain,
+        detail_frequency,
+        detail_attenuation,
+        detail_weight,
+        broad_max,
+        mid_max,
+        detail_max,
+        height_exponent,
+        lo,
+        span,
+    };
+    fill_continent_parallel(pure, height, pos, &args);
+}
 
-    for idx in 0..n_cells {
-        let pure_at = pure_start + idx;
-        let height_at = height_start + idx;
-        if pure_at > pure_end || height_at > height_end || height_at < height_start {
-            panic!(
-                "gen_continent_field tried to enter data at pure {pure_at} / height {height_at}"
-            );
-        }
-        let o = (idx * 3) as usize;
+struct ContinentChunk<'a> {
+    warp_seeds: &'a [u64],
+    warp_octaves: usize,
+    warp_frequency: f32,
+    warp_amplitude: f32,
+    broad_seeds: &'a [u64],
+    mid_seeds: &'a [u64],
+    detail_seeds: &'a [u64],
+    continent_frequency: f32,
+    continent_attenuation: f32,
+    continent_gain: f32,
+    detail_frequency: f32,
+    detail_attenuation: f32,
+    detail_weight: f32,
+    broad_max: f32,
+    mid_max: f32,
+    detail_max: f32,
+    height_exponent: f32,
+    lo: f32,
+    span: f32,
+}
+
+fn write_continent_chunk(pure_chunk: &mut [f32], height_chunk: &mut [f32], pos_chunk: &[f32], args: &ContinentChunk<'_>) {
+    for i in 0..pure_chunk.len() {
+        let o = i * 3;
         let (px, py, pz) = warped_unit(
-            pos[o],
-            pos[o + 1],
-            pos[o + 2],
-            &warp_seeds,
-            warp_octaves,
-            warp_frequency,
-            warp_amplitude,
+            pos_chunk[o],
+            pos_chunk[o + 1],
+            pos_chunk[o + 2],
+            args.warp_seeds,
+            args.warp_octaves,
+            args.warp_frequency,
+            args.warp_amplitude,
         );
-        let broad = fbm_at(px, py, pz, continent_frequency, 1.0, 1.0, broad_seeds) / broad_max;
+        let broad = fbm_at(px, py, pz, args.continent_frequency, 1.0, 1.0, args.broad_seeds) / args.broad_max;
         let mid = fbm_at(
             px,
             py,
             pz,
-            continent_frequency * 2.35,
-            continent_attenuation,
+            args.continent_frequency * 2.35,
+            args.continent_attenuation,
             1.0,
-            mid_seeds,
-        ) / mid_max;
+            args.mid_seeds,
+        ) / args.mid_max;
         let continent = ((broad.clamp(-1.0, 1.0) + 0.45 * mid.clamp(-1.0, 1.0)) / 1.45
-            * continent_gain)
+            * args.continent_gain)
             .clamp(-1.0, 1.0);
         let detail = (fbm_at(
             px,
             py,
             pz,
-            detail_frequency,
-            detail_attenuation,
+            args.detail_frequency,
+            args.detail_attenuation,
             1.0,
-            &detail_seeds,
-        ) / detail_max)
+            args.detail_seeds,
+        ) / args.detail_max)
             .clamp(-1.0, 1.0);
         let base = (continent * 0.5 + 0.5)
             .clamp(0.0, 1.0)
-            .powf(height_exponent);
-        let height_unit = (base + detail_weight * detail).clamp(0.0, 1.0);
-        data[pure_at as usize] = continent + detail_weight * detail;
-        data[height_at as usize] = lo + height_unit * span;
+            .powf(args.height_exponent);
+        let height_unit = (base + args.detail_weight * detail).clamp(0.0, 1.0);
+        pure_chunk[i] = continent + args.detail_weight * detail;
+        height_chunk[i] = args.lo + height_unit * args.span;
     }
-    ()
+}
+
+fn fill_continent_parallel(pure: &mut [f32], height: &mut [f32], pos: &[f32], args: &ContinentChunk<'_>) {
+    pure.par_chunks_mut(CELL_CHUNK)
+        .zip(height.par_chunks_mut(CELL_CHUNK))
+        .zip(pos.par_chunks(CELL_CHUNK * 3))
+        .for_each(|((pure_chunk, height_chunk), pos_chunk)| {
+            write_continent_chunk(pure_chunk, height_chunk, pos_chunk, args);
+        });
+}
+
+fn pure_and_height_spans(
+    data: &mut [f32],
+    pure_start: i32,
+    pure_end: i32,
+    height_start: i32,
+    height_end: i32,
+    n: usize,
+) -> (&mut [f32], &mut [f32]) {
+    let pure_start = pure_start as usize;
+    let pure_end = pure_end as usize;
+    let height_start = height_start as usize;
+    let height_end = height_end as usize;
+    let pure_ok =
+        pure_end.saturating_add(1) == pure_start.saturating_add(n) && pure_end < data.len();
+    let height_ok =
+        height_end.saturating_add(1) == height_start.saturating_add(n) && height_end < data.len();
+    if pure_ok && height_ok && height_start >= pure_start + n {
+        let (head, tail) = data.split_at_mut(height_start);
+        return (&mut head[pure_start..pure_start + n], &mut tail[..n]);
+    }
+    if pure_ok && height_ok && pure_start >= height_start + n {
+        let (head, tail) = data.split_at_mut(pure_start);
+        return (&mut tail[..n], &mut head[height_start..height_start + n]);
+    }
+    panic!(
+        "gen_continent_field tried to enter data at pure {pure_start}..{pure_end} / height {height_start}..{height_end}"
+    );
 }
 
 pub fn gen_height_adj_noise(

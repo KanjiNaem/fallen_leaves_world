@@ -1,3 +1,8 @@
+use rayon::prelude::*;
+
+// 64 f32 = four cache lines
+const CELL_CHUNK: usize = 64;
+
 fn read_pos_xyz(pos: &[f32], idx: i32) -> [f32; 3] {
     let o = (idx * 3) as usize;
     [pos[o], pos[o + 1], pos[o + 2]]
@@ -352,13 +357,173 @@ pub fn gen_cell_unit_sphere_pos_data(data_arr: &mut [f32], n: i32, ws: i32) -> (
     let ico = ico_positions();
     let faces = ico_faces();
     let edges = ico_edges();
-    for idx in 0..n {
-        let pos = pos_from_raw(idx_to_raw(idx, ws), ws, &ico, &faces, &edges);
-        let basis = (idx * 3) as usize;
-        data_arr[basis] = pos[0];
-        data_arr[basis + 1] = pos[1];
-        data_arr[basis + 2] = pos[2];
+    data_arr
+        .par_chunks_mut(CELL_CHUNK * 3)
+        .enumerate()
+        .for_each(|(chunk_i, chunk)| {
+            let base = chunk_i * CELL_CHUNK;
+            for local in 0..chunk.len() / 3 {
+                let idx = (base + local) as i32;
+                let pos = pos_from_raw(idx_to_raw(idx, ws), ws, &ico, &faces, &edges);
+                let o = local * 3;
+                chunk[o] = pos[0];
+                chunk[o + 1] = pos[1];
+                chunk[o + 2] = pos[2];
+            }
+        });
+}
+
+fn face_neighbor_ids(
+    iv0: usize,
+    iv1: usize,
+    iv2: usize,
+    a: i32,
+    b: i32,
+    c: i32,
+    ws: i32,
+    face_i: usize,
+    edges: &[(usize, usize); 30],
+) -> ([i32; 6], usize) {
+    const STEPS: [(i32, i32, i32); 6] = [
+        (1, -1, 0),
+        (-1, 1, 0),
+        (1, 0, -1),
+        (-1, 0, 1),
+        (0, 1, -1),
+        (0, -1, 1),
+    ];
+    let mut ids = [-1; 6];
+    let mut n = 0;
+    for (da, db, dc) in STEPS {
+        let (a2, b2, c2) = (a + da, b + db, c + dc);
+        if a2 < 0 || b2 < 0 || c2 < 0 || a2 + b2 + c2 != ws {
+            continue;
+        }
+        ids[n] = raw_to_idx(
+            bary_to_raw(iv0, iv1, iv2, a2, b2, c2, ws, face_i, edges),
+            ws,
+        );
+        n += 1;
     }
+    (ids, n)
+}
+
+fn write_face_interiors(
+    face_i: usize,
+    face_ids: &mut [i32],
+    face_cnt: &mut [u8],
+    ws: i32,
+    faces: &[[usize; 3]; 20],
+    edges: &[(usize, usize); 30],
+) {
+    let (iv0, iv1, iv2) = (faces[face_i][0], faces[face_i][1], faces[face_i][2]);
+    for a in 1..ws {
+        for b in 1..=(ws - a - 1) {
+            let c = ws - a - b;
+            let local = interior_index(a, b, ws) as usize;
+            let o = local * 6;
+            let (ids, n) = face_neighbor_ids(iv0, iv1, iv2, a, b, c, ws, face_i, edges);
+            debug_assert_eq!(n, 6);
+            face_ids[o..o + 6].copy_from_slice(&ids);
+            face_cnt[local] = 6;
+        }
+    }
+}
+
+fn push_boundary_cell(
+    neighbor_ids: &mut [i32],
+    neighbor_cnt: &mut [u8],
+    iv0: usize,
+    iv1: usize,
+    iv2: usize,
+    a: i32,
+    b: i32,
+    c: i32,
+    ws: i32,
+    face_i: usize,
+    edges: &[(usize, usize); 30],
+) {
+    let id = raw_to_idx(bary_to_raw(iv0, iv1, iv2, a, b, c, ws, face_i, edges), ws);
+    let (ids, n) = face_neighbor_ids(iv0, iv1, iv2, a, b, c, ws, face_i, edges);
+    for id2 in ids[..n].iter().copied() {
+        push_neighbor(neighbor_ids, neighbor_cnt, id, id2);
+    }
+}
+
+fn write_boundary_neighbors(
+    neighbor_ids: &mut [i32],
+    neighbor_cnt: &mut [u8],
+    ws: i32,
+    faces: &[[usize; 3]; 20],
+    edges: &[(usize, usize); 30],
+) {
+    for (face_i, face) in faces.iter().enumerate() {
+        let (iv0, iv1, iv2) = (face[0], face[1], face[2]);
+        for a in 0..=ws {
+            let b = ws - a;
+            push_boundary_cell(
+                neighbor_ids,
+                neighbor_cnt,
+                iv0,
+                iv1,
+                iv2,
+                a,
+                b,
+                0,
+                ws,
+                face_i,
+                edges,
+            );
+        }
+        for a in 0..=ws {
+            let c = ws - a;
+            push_boundary_cell(
+                neighbor_ids,
+                neighbor_cnt,
+                iv0,
+                iv1,
+                iv2,
+                a,
+                0,
+                c,
+                ws,
+                face_i,
+                edges,
+            );
+        }
+        for b in 0..=ws {
+            let c = ws - b;
+            push_boundary_cell(
+                neighbor_ids,
+                neighbor_cnt,
+                iv0,
+                iv1,
+                iv2,
+                0,
+                b,
+                c,
+                ws,
+                face_i,
+                edges,
+            );
+        }
+    }
+}
+
+fn sort_neighbor_rings(neighbor_ids: &mut [i32], neighbor_cnt: &[u8], unit_cell_pos: &[f32]) {
+    neighbor_ids
+        .par_chunks_mut(CELL_CHUNK * 6)
+        .zip(neighbor_cnt.par_chunks(CELL_CHUNK))
+        .enumerate()
+        .for_each(|(chunk_i, (ids, cnts))| {
+            let base = chunk_i * CELL_CHUNK;
+            for local in 0..cnts.len() {
+                let cnt = cnts[local] as usize;
+                debug_assert!(cnt <= 6);
+                let o = local * 6;
+                sort_ring_angular_soa(unit_cell_pos, (base + local) as i32, &mut ids[o..o + cnt]);
+            }
+        });
 }
 
 pub fn gen_neighbor_id_and_cnt_data(
@@ -368,51 +533,30 @@ pub fn gen_neighbor_id_and_cnt_data(
     n: i32,
     ws: i32,
 ) -> () {
+    debug_assert_eq!(n, 10 * ws * ws + 2);
+    debug_assert_eq!(neighbor_ids.len(), (n * 6) as usize);
+    debug_assert_eq!(neighbor_cnt.len(), n as usize);
+    debug_assert_eq!(unit_cell_pos.len(), (n * 3) as usize);
     neighbor_ids.fill(-1);
     neighbor_cnt.fill(0);
 
     let faces = ico_faces();
     let edges = ico_edges();
-    let steps = [
-        (1, -1, 0),
-        (-1, 1, 0),
-        (1, 0, -1),
-        (-1, 0, 1),
-        (0, 1, -1),
-        (0, -1, 1),
-    ];
-
-    for (face_i, face) in faces.iter().enumerate() {
-        let (iv_idx0, iv_idx1, iv_idx2) = (face[0], face[1], face[2]);
-        for a in 0..=ws {
-            for b in 0..=(ws - a) {
-                let c = ws - a - b;
-                let id = raw_to_idx(
-                    bary_to_raw(iv_idx0, iv_idx1, iv_idx2, a, b, c, ws, face_i, &edges),
-                    ws,
-                );
-                for (dif_a, dif_b, dif_c) in steps {
-                    let (a2, b2, c2) = (a + dif_a, b + dif_b, c + dif_c);
-                    if a2 < 0 || b2 < 0 || c2 < 0 || a2 + b2 + c2 != ws {
-                        continue;
-                    }
-                    let id2 = raw_to_idx(
-                        bary_to_raw(iv_idx0, iv_idx1, iv_idx2, a2, b2, c2, ws, face_i, &edges),
-                        ws,
-                    );
-                    push_neighbor(neighbor_ids, neighbor_cnt, id, id2);
-                    push_neighbor(neighbor_ids, neighbor_cnt, id2, id);
-                }
-            }
-        }
+    let interiors = ((ws - 1) * (ws - 2) / 2) as usize;
+    if interiors > 0 {
+        let interior_base = (10 + 30 * (ws - 1)) as usize;
+        let interior_cells = 20 * interiors;
+        let ids = &mut neighbor_ids[interior_base * 6..(interior_base + interior_cells) * 6];
+        let cnts = &mut neighbor_cnt[interior_base..interior_base + interior_cells];
+        ids.par_chunks_mut(interiors * 6)
+            .zip(cnts.par_chunks_mut(interiors))
+            .enumerate()
+            .for_each(|(face_i, (face_ids, face_cnt))| {
+                write_face_interiors(face_i, face_ids, face_cnt, ws, &faces, &edges);
+            });
     }
-
-    for idx in 0..n {
-        let cnt = neighbor_cnt[idx as usize] as usize;
-        debug_assert!(cnt <= 6);
-        let base = (idx * 6) as usize;
-        sort_ring_angular_soa(unit_cell_pos, idx, &mut neighbor_ids[base..base + cnt]);
-    }
+    write_boundary_neighbors(neighbor_ids, neighbor_cnt, ws, &faces, &edges);
+    sort_neighbor_rings(neighbor_ids, neighbor_cnt, unit_cell_pos);
 }
 
 pub fn vec_to_cell_idx(x: f32, y: f32, z: f32, pos: &[f32], n: i32) -> i32 {
@@ -599,6 +743,83 @@ pub fn write_cell_disk(
     }
 }
 
+fn write_hex_fan_cell(
+    curr_idx: usize,
+    local: usize,
+    n: usize,
+    world_height: f32,
+    global_data: &[f32],
+    hex_verts: &mut [f32],
+    norm_height: &mut [f32],
+    tri_faces: &mut [u32],
+    cell_unit_sphere_pos: &[f32],
+    neighbor_ids: &[i32],
+    neighbor_cnt: &[u8],
+) {
+    let lo = 0.0;
+    let curr_height = global_data[n + curr_idx];
+    let norm = ((curr_height - lo) / (world_height - lo)).clamp(0.0, 1.0);
+
+    let vert_basis = local * 21;
+    let uv_basis = local * 7;
+    let face_basis = local * 18;
+    let neighbor_basis = curr_idx * 6;
+    let curr_neighbor_cnt = neighbor_cnt[curr_idx] as usize;
+    let radius = 1.0;
+
+    let center = read_pos_xyz(cell_unit_sphere_pos, curr_idx as i32);
+    let scaled_center = scale_vec3(center, radius);
+    hex_verts[vert_basis] = scaled_center[0];
+    hex_verts[vert_basis + 1] = scaled_center[1];
+    hex_verts[vert_basis + 2] = scaled_center[2];
+    norm_height[uv_basis] = norm;
+
+    for i in 0..curr_neighbor_cnt {
+        let neighbor_a = neighbor_ids[neighbor_basis + i] as usize;
+        let neighbor_b = neighbor_ids[neighbor_basis + (i + 1) % curr_neighbor_cnt] as usize;
+        let mut triple = [curr_idx, neighbor_a, neighbor_b];
+        triple.sort_unstable();
+        let corner = scale_vec3(
+            normalize_vec3(add3(
+                read_pos_xyz(cell_unit_sphere_pos, triple[0] as i32),
+                read_pos_xyz(cell_unit_sphere_pos, triple[1] as i32),
+                read_pos_xyz(cell_unit_sphere_pos, triple[2] as i32),
+            )),
+            radius,
+        );
+        let adj = vert_basis + (i + 1) * 3;
+        hex_verts[adj] = corner[0];
+        hex_verts[adj + 1] = corner[1];
+        hex_verts[adj + 2] = corner[2];
+        norm_height[uv_basis + 1 + i] = norm;
+    }
+
+    let hex_vert_basis = (curr_idx * 7) as u32;
+    for i in 0..curr_neighbor_cnt {
+        let mut i1 = hex_vert_basis + 1 + i as u32;
+        let mut i2 = hex_vert_basis + 1 + ((i + 1) % curr_neighbor_cnt) as u32;
+        let vert_0 = [
+            hex_verts[vert_basis],
+            hex_verts[vert_basis + 1],
+            hex_verts[vert_basis + 2],
+        ];
+        let tri_1 = vert_basis + (i + 1) * 3;
+        let tri_2 = vert_basis + ((i + 1) % curr_neighbor_cnt + 1) * 3;
+        let vert_1 = [hex_verts[tri_1], hex_verts[tri_1 + 1], hex_verts[tri_1 + 2]];
+        let vert_2 = [hex_verts[tri_2], hex_verts[tri_2 + 1], hex_verts[tri_2 + 2]];
+        if dot_vec3(
+            cross_vec3(sub_vec3(vert_1, vert_0), sub_vec3(vert_2, vert_0)),
+            center,
+        ) < 0.0
+        {
+            core::mem::swap(&mut i1, &mut i2);
+        }
+        tri_faces[face_basis + i * 3] = hex_vert_basis;
+        tri_faces[face_basis + i * 3 + 1] = i1;
+        tri_faces[face_basis + i * 3 + 2] = i2;
+    }
+}
+
 pub fn gen_hex_vert_and_norm_height_and_tri_faces_data(
     global_data: &[f32],
     hex_vert_data_arr: &mut [f32],
@@ -611,81 +832,31 @@ pub fn gen_hex_vert_and_norm_height_and_tri_faces_data(
     world_height: f32,
 ) -> () {
     let n = n as usize;
-    let lo = 0.0;
-    for curr_idx in 0..n {
-        let height_idx = n + curr_idx;
-        let curr_height = global_data[height_idx];
-        let norm_height = ((curr_height - lo) / (world_height - lo)).clamp(0.0, 1.0);
-
-        let total_vert_basis = curr_idx * 21;
-        let uvs_basis = curr_idx * 7;
-        let faces_basis = curr_idx * 18;
-        let neighbor_basis = curr_idx * 6;
-        let curr_neighbor_cnt = neighbor_cnt[curr_idx] as usize;
-        let radius = 1.0;
-
-        let center = read_pos_xyz(cell_unit_sphere_pos, curr_idx as i32);
-        let scaled_center = scale_vec3(center, radius);
-        hex_vert_data_arr[total_vert_basis] = scaled_center[0];
-        hex_vert_data_arr[total_vert_basis + 1] = scaled_center[1];
-        hex_vert_data_arr[total_vert_basis + 2] = scaled_center[2];
-        norm_height_data_arr[uvs_basis] = norm_height;
-
-        for i in 0..curr_neighbor_cnt {
-            let neighbor_a = neighbor_ids[neighbor_basis + i] as usize;
-            let neighbor_b = neighbor_ids[neighbor_basis + (i + 1) % curr_neighbor_cnt] as usize;
-            let mut triple = [curr_idx, neighbor_a, neighbor_b];
-            triple.sort_unstable();
-            let corner = scale_vec3(
-                normalize_vec3(add3(
-                    read_pos_xyz(cell_unit_sphere_pos, triple[0] as i32),
-                    read_pos_xyz(cell_unit_sphere_pos, triple[1] as i32),
-                    read_pos_xyz(cell_unit_sphere_pos, triple[2] as i32),
-                )),
-                radius,
-            );
-
-            let adj_vert_basis = total_vert_basis + (i + 1) * 3;
-            hex_vert_data_arr[adj_vert_basis] = corner[0];
-            hex_vert_data_arr[adj_vert_basis + 1] = corner[1];
-            hex_vert_data_arr[adj_vert_basis + 2] = corner[2];
-            norm_height_data_arr[uvs_basis + 1 + i] = norm_height;
-        }
-
-        let hex_vert_basis = (curr_idx * 7) as u32;
-        for i in 0..curr_neighbor_cnt {
-            let mut i1 = hex_vert_basis + 1 + i as u32;
-            let mut i2 = hex_vert_basis + 1 + ((i + 1) % curr_neighbor_cnt) as u32;
-            let vert_0 = [
-                hex_vert_data_arr[total_vert_basis],
-                hex_vert_data_arr[total_vert_basis + 1],
-                hex_vert_data_arr[total_vert_basis + 2],
-            ];
-
-            let tri_1_vert_basis = total_vert_basis + (i + 1) * 3;
-            let tri_2_vert_basis = total_vert_basis + ((i + 1) % curr_neighbor_cnt + 1) * 3;
-            let vert_1 = [
-                hex_vert_data_arr[tri_1_vert_basis],
-                hex_vert_data_arr[tri_1_vert_basis + 1],
-                hex_vert_data_arr[tri_1_vert_basis + 2],
-            ];
-            let vert_2 = [
-                hex_vert_data_arr[tri_2_vert_basis],
-                hex_vert_data_arr[tri_2_vert_basis + 1],
-                hex_vert_data_arr[tri_2_vert_basis + 2],
-            ];
-
-            if dot_vec3(
-                cross_vec3(sub_vec3(vert_1, vert_0), sub_vec3(vert_2, vert_0)),
-                center,
-            ) < 0.0
-            {
-                core::mem::swap(&mut i1, &mut i2);
+    debug_assert_eq!(hex_vert_data_arr.len(), n * 21);
+    debug_assert_eq!(norm_height_data_arr.len(), n * 7);
+    debug_assert_eq!(tri_faces_data_array.len(), n * 18);
+    hex_vert_data_arr
+        .par_chunks_mut(CELL_CHUNK * 21)
+        .zip(norm_height_data_arr.par_chunks_mut(CELL_CHUNK * 7))
+        .zip(tri_faces_data_array.par_chunks_mut(CELL_CHUNK * 18))
+        .enumerate()
+        .for_each(|(chunk_i, ((verts, heights), faces))| {
+            let base = chunk_i * CELL_CHUNK;
+            let cells = heights.len() / 7;
+            for local in 0..cells {
+                write_hex_fan_cell(
+                    base + local,
+                    local,
+                    n,
+                    world_height,
+                    global_data,
+                    verts,
+                    heights,
+                    faces,
+                    cell_unit_sphere_pos,
+                    neighbor_ids,
+                    neighbor_cnt,
+                );
             }
-
-            tri_faces_data_array[faces_basis + i * 3] = hex_vert_basis;
-            tri_faces_data_array[faces_basis + i * 3 + 1] = i1;
-            tri_faces_data_array[faces_basis + i * 3 + 2] = i2;
-        }
-    }
+        });
 }
