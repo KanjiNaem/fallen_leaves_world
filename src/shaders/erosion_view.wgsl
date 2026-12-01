@@ -1,5 +1,4 @@
 const PI: f32 = 3.14159265359;
-const MAX_LIGHTS: u32 = 8u;
 
 const LIGHT_TYPE_POINT: u32 = 0u;
 const LIGHT_TYPE_DIRECTIONAL: u32 = 1u;
@@ -21,7 +20,7 @@ struct LightData {
 struct FrameUniforms {
     view: mat4x4<f32>,
     proj: mat4x4<f32>,
-    lights: array<LightData, MAX_LIGHTS>,
+    lights: array<LightData, 8>,
     num_lights: u32,
     ambient_intensity: f32,
     show_erosion: u32,
