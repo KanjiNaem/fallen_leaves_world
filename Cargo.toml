@@ -9,6 +9,7 @@ image = "0.25.10"
 kiss3d = "0.41.0"
 rand = "0.8"
 rayon = "1.10"
+wgpu = "29"
 
 [[bin]]
 name = "render_pipeline_struct"

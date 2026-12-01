@@ -11,7 +11,7 @@ const GRAD_3D_SIMPLEX: [f32; 36] = [
     1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 1.0, -1.0, 0.0, -1.0, -1.0, 0.0, 1.0, 0.0, 1.0, -1.0, 0.0, 1.0,
     1.0, 0.0, -1.0, -1.0, 0.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 1.0, -1.0, 0.0, -1.0,
     -1.0,
-]; // gradients indexed via idx * 3
+]; // gradient base = idx * 3
 
 pub enum NoiseParamsPresetVals {
     DEFAULT,
@@ -328,7 +328,12 @@ struct ContinentChunk<'a> {
     span: f32,
 }
 
-fn write_continent_chunk(pure_chunk: &mut [f32], height_chunk: &mut [f32], pos_chunk: &[f32], args: &ContinentChunk<'_>) {
+fn write_continent_chunk(
+    pure_chunk: &mut [f32],
+    height_chunk: &mut [f32],
+    pos_chunk: &[f32],
+    args: &ContinentChunk<'_>,
+) {
     for i in 0..pure_chunk.len() {
         let o = i * 3;
         let (px, py, pz) = warped_unit(
@@ -340,7 +345,15 @@ fn write_continent_chunk(pure_chunk: &mut [f32], height_chunk: &mut [f32], pos_c
             args.warp_frequency,
             args.warp_amplitude,
         );
-        let broad = fbm_at(px, py, pz, args.continent_frequency, 1.0, 1.0, args.broad_seeds) / args.broad_max;
+        let broad = fbm_at(
+            px,
+            py,
+            pz,
+            args.continent_frequency,
+            1.0,
+            1.0,
+            args.broad_seeds,
+        ) / args.broad_max;
         let mid = fbm_at(
             px,
             py,
@@ -372,7 +385,12 @@ fn write_continent_chunk(pure_chunk: &mut [f32], height_chunk: &mut [f32], pos_c
     }
 }
 
-fn fill_continent_parallel(pure: &mut [f32], height: &mut [f32], pos: &[f32], args: &ContinentChunk<'_>) {
+fn fill_continent_parallel(
+    pure: &mut [f32],
+    height: &mut [f32],
+    pos: &[f32],
+    args: &ContinentChunk<'_>,
+) {
     pure.par_chunks_mut(CELL_CHUNK)
         .zip(height.par_chunks_mut(CELL_CHUNK))
         .zip(pos.par_chunks(CELL_CHUNK * 3))

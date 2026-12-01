@@ -3,7 +3,7 @@ use rayon::prelude::*;
 // 64 f32 = four cache lines
 const CELL_CHUNK: usize = 64;
 
-fn read_pos_xyz(pos: &[f32], idx: i32) -> [f32; 3] {
+pub(crate) fn read_pos_xyz(pos: &[f32], idx: i32) -> [f32; 3] {
     let o = (idx * 3) as usize;
     [pos[o], pos[o + 1], pos[o + 2]]
 }
@@ -13,7 +13,7 @@ pub fn round_to(num: f32, dec_spaces: i32) -> f32 {
     (num * factor).round() / factor
 }
 
-fn tangent_basis(c: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+pub(crate) fn tangent_basis(c: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let r = if c[2].abs() < 0.9 {
         [0.0, 0.0, 1.0]
     } else {
@@ -22,6 +22,23 @@ fn tangent_basis(c: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let x = normalize_vec3(cross_vec3(r, c));
     let y = normalize_vec3(cross_vec3(c, x));
     (x, y)
+}
+
+pub(crate) fn edge_tangent(
+    center: [f32; 3],
+    neighbor: [f32; 3],
+    tx: [f32; 3],
+    ty: [f32; 3],
+) -> (f32, [f32; 2]) {
+    let delta = sub_vec3(neighbor, center);
+    let chord = dot_vec3(delta, delta).sqrt();
+    let tang = sub_vec3(delta, scale_vec3(center, dot_vec3(delta, center)));
+    let tlen = dot_vec3(tang, tang).sqrt();
+    if chord < 1.0e-8 || tlen < 1.0e-8 {
+        return (chord, [0.0, 0.0]);
+    }
+    let tang = scale_vec3(tang, 1.0 / tlen);
+    (chord, [dot_vec3(tang, tx), dot_vec3(tang, ty)])
 }
 
 // geodesic lattice: raw ids from barycentric face coords, remapped so poles sit at N-2 / N-1.
@@ -35,15 +52,15 @@ fn add_vec3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
-fn sub_vec3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn sub_vec3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-fn scale_vec3(a: [f32; 3], s: f32) -> [f32; 3] {
+pub(crate) fn scale_vec3(a: [f32; 3], s: f32) -> [f32; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
 }
 
-fn dot_vec3(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(crate) fn dot_vec3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 

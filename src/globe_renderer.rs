@@ -4,7 +4,9 @@ use kiss3d::prelude::*;
 use kiss3d::resource::TextureManager;
 use kiss3d::resource::vertex_index::VertexIndex;
 
+use crate::erosion_view::ErosionDraw;
 use crate::helpers;
+use crate::hydro_erosion;
 use crate::worldgen_pipeline::HexWorldPipelineRenderStruct;
 
 const HEIGHT_RAMP_TEX: &str = "hex_height_ramp";
@@ -28,6 +30,7 @@ struct HexChunks {
     nodes: [SceneNode3d; CHUNK_COUNT],
     normals: [[f32; 3]; CHUNK_COUNT],
     detail: Option<DetailLod>,
+    material: Rc<RefCell<Box<dyn Material3d>>>,
 }
 
 struct DetailLod {
@@ -195,12 +198,13 @@ fn add_globe_lights(scene: &mut SceneNode3d) {
     );
 }
 
-fn style_hex_node(node: &mut SceneNode3d) {
+fn style_hex_node(node: &mut SceneNode3d, material: &Rc<RefCell<Box<dyn Material3d>>>) {
     node.set_color(Color::new(1.0, 1.0, 1.0, 1.0))
         .set_metallic(0.0)
         .set_roughness(0.92)
         .enable_backface_culling(true)
-        .set_texture_with_name(HEIGHT_RAMP_TEX);
+        .set_texture_with_name(HEIGHT_RAMP_TEX)
+        .set_material(material.clone());
 }
 
 fn simplex_dots_gpu_mesh(pipeline: &HexWorldPipelineRenderStruct) -> Rc<RefCell<GpuMesh3d>> {
@@ -254,17 +258,19 @@ fn spawn_chunk_nodes(
     rig: &mut SceneNode3d,
     meshes: [Rc<RefCell<GpuMesh3d>>; CHUNK_COUNT],
     scale: f32,
+    material: Rc<RefCell<Box<dyn Material3d>>>,
 ) -> HexChunks {
     let normals = helpers::ico_face_normals();
     let nodes = core::array::from_fn(|i| {
         let mut node = rig.add_mesh(meshes[i].clone(), Vec3::splat(scale));
-        style_hex_node(&mut node);
+        style_hex_node(&mut node, &material);
         node
     });
     HexChunks {
         nodes,
         normals,
         detail: None,
+        material,
     }
 }
 
@@ -361,7 +367,7 @@ fn hex_fan_chunk_meshes(
             remap[v] = dst;
             let o = v * 3;
             coords[chunk].push(Vec3::new(verts[o], verts[o + 1], verts[o + 2]));
-            uvs[chunk].push(Vec2::new(tans[v], 0.5));
+            uvs[chunk].push(Vec2::new(tans[v], (v / 7) as f32));
             dst as VertexIndex
         };
         for t in 0..cnt {
@@ -415,7 +421,7 @@ fn hex_fan_cells_mesh(
                 verts[o + 1] * DETAIL_SHELL,
                 verts[o + 2] * DETAIL_SHELL,
             ));
-            uvs.push(Vec2::new(tans[v], 0.5));
+            uvs.push(Vec2::new(tans[v], cell as f32));
         }
         let origin = cell * 7;
         for t in 0..cnt {
@@ -511,7 +517,7 @@ fn compact_chunk_meshes(
                         pipeline.cell_unit_sphere_pos[o + 1],
                         pipeline.cell_unit_sphere_pos[o + 2],
                     ));
-                    uvs.push(Vec2::new(pipeline.norm_height[v * 7], 0.5));
+                    uvs.push(Vec2::new(pipeline.norm_height[v * 7], v as f32));
                 }
                 out[k] = remap[v] as VertexIndex;
             }
@@ -538,6 +544,7 @@ fn sync_detail_lod(
     rig: &mut SceneNode3d,
     pipeline: &HexWorldPipelineRenderStruct,
     scale: f32,
+    material: &Rc<RefCell<Box<dyn Material3d>>>,
 ) {
     let local = rig.inverse_rotation().mul_vec3(Vec3::Z);
     let cell = helpers::nearest_cell_idx(
@@ -565,7 +572,7 @@ fn sync_detail_lod(
     }
     let mesh = hex_fan_cells_mesh(pipeline, &lod.order);
     let mut node = rig.add_mesh(mesh, Vec3::splat(scale));
-    style_hex_node(&mut node);
+    style_hex_node(&mut node, material);
     lod.node = Some(node);
     lod.center = cell;
 }
@@ -573,6 +580,7 @@ fn sync_detail_lod(
 fn spawn_hex_globe_view(
     rig: &mut SceneNode3d,
     pipeline: &HexWorldPipelineRenderStruct,
+    material: Rc<RefCell<Box<dyn Material3d>>>,
 ) -> HexChunks {
     let radius = globe_radius(pipeline);
     TextureManager::get_global_manager(|tm| {
@@ -589,7 +597,7 @@ fn spawn_hex_globe_view(
     } else {
         compact_chunk_meshes(pipeline, &cell_face)
     };
-    let mut chunks = spawn_chunk_nodes(rig, meshes, radius);
+    let mut chunks = spawn_chunk_nodes(rig, meshes, radius, material);
     if pipeline.ws > HEX_FAN_MAX_WS {
         chunks.detail = Some(empty_detail(pipeline.n as usize));
     }
@@ -677,8 +685,9 @@ fn sync_view(view: &mut LiveView, eye: Vec3, pipeline: &HexWorldPipelineRenderSt
     let LiveView { rig, kind, .. } = view;
     if let ActiveView::Hex(chunks) = kind {
         cull_hex_chunks(chunks, eye, rig.rotation());
+        let material = chunks.material.clone();
         if let Some(lod) = &mut chunks.detail {
-            sync_detail_lod(lod, rig, pipeline, globe_radius(pipeline));
+            sync_detail_lod(lod, rig, pipeline, globe_radius(pipeline), &material);
         }
     }
 }
@@ -687,6 +696,7 @@ fn open_view(
     scene: &mut SceneNode3d,
     mode: RenderMode,
     pipeline: &HexWorldPipelineRenderStruct,
+    material: &Rc<RefCell<Box<dyn Material3d>>>,
 ) -> LiveView {
     add_globe_lights(scene);
     let mut rig = scene.add_group();
@@ -699,7 +709,9 @@ fn open_view(
                 .set_position(Vec3::new(-2.0, 1.5, 2.5));
             ActiveView::Simplex
         }
-        RenderMode::HexGlobe => ActiveView::Hex(spawn_hex_globe_view(&mut rig, pipeline)),
+        RenderMode::HexGlobe => {
+            ActiveView::Hex(spawn_hex_globe_view(&mut rig, pipeline, material.clone()))
+        }
     };
     LiveView {
         rig,
@@ -710,6 +722,17 @@ fn open_view(
 
 pub async fn render_hex_pipeline(pipeline: &HexWorldPipelineRenderStruct) {
     let mut window = Window::new("globe_render").await;
+    let mut erosion = hydro_erosion::create_erosion_buffers(pipeline);
+    let draw = ErosionDraw::new(
+        [&erosion.terrain_copy.cells[0], &erosion.terrain_copy.cells[1]],
+        pipeline.world_height,
+        pipeline.water_lvl,
+        erosion.terrain_copy.latest_slot(),
+    );
+    let height_material = draw.material();
+    let mut erode = false;
+    let mut hover_key = (i32::MIN, u32::MAX, false);
+    let mut hover_height = 0.0f32;
     window.set_ambient(0.8);
     let radius = globe_radius(pipeline);
     let view = Rc::new(RefCell::new(LiveView {
@@ -720,7 +743,7 @@ pub async fn render_hex_pipeline(pipeline: &HexWorldPipelineRenderStruct) {
     let mut camera = GlobeCamera::new(radius, view.clone(), pipeline);
     let mut scene = SceneNode3d::empty();
     let mut render_mode = RenderMode::HexGlobe;
-    *view.borrow_mut() = open_view(&mut scene, render_mode, pipeline);
+    *view.borrow_mut() = open_view(&mut scene, render_mode, pipeline, &height_material);
     let font = Font::default();
 
     let switch_render_mode = |curr_mode: RenderMode| {
@@ -733,18 +756,45 @@ pub async fn render_hex_pipeline(pipeline: &HexWorldPipelineRenderStruct) {
 
     while window.render_3d(&mut scene, &mut camera).await {
         for event in window.events().iter() {
-            if let WindowEvent::Key(Key::G, Action::Press, _) = event.value {
-                render_mode = switch_render_mode(render_mode);
-                scene = SceneNode3d::empty();
-                camera.frame_radius(radius);
-                *view.borrow_mut() = open_view(&mut scene, render_mode, pipeline);
+            match event.value {
+                WindowEvent::Key(Key::G, Action::Press, _) => {
+                    render_mode = switch_render_mode(render_mode);
+                    scene = SceneNode3d::empty();
+                    camera.frame_radius(radius);
+                    *view.borrow_mut() = open_view(&mut scene, render_mode, pipeline, &height_material);
+                }
+                WindowEvent::Key(Key::E, Action::Press, _) => erode = !erode,
+                WindowEvent::Key(Key::Space, Action::Press, _) => erosion.terrain_copy.step(),
+                WindowEvent::Key(Key::H, Action::Press, _) => draw.toggle_source(),
+                _ => {}
             }
         }
+        if erode {
+            erosion.terrain_copy.step();
+        }
+        draw.set_latest_slot(erosion.terrain_copy.latest_slot());
+        let mode = if draw.showing_erosion() { "erosion" } else { "noise" };
+        let steps = format!("steps {}  {mode}", erosion.terrain_copy.steps);
+        window.draw_text(&steps, Vec2::new(16.0, 16.0), HOVER_TEXT_SCALE, &font, WHITE);
         if let Some(cell) = view.borrow().hover_cell {
             let rot = view.borrow().rig.rotation();
             let boundary = hex_boundary(pipeline, cell, rot);
             window.draw_polyline(&boundary);
-            let curr_cell_height_label = helpers::round_to(pipeline.global_noise_data[(pipeline.start_idx_height_adj_noise + cell) as usize], 2).to_string();
+            let erosion_on = draw.showing_erosion();
+            let key = (cell, erosion.terrain_copy.steps, erosion_on);
+            if key != hover_key {
+                hover_height = if erosion_on {
+                    erosion
+                        .terrain_copy
+                        .read_terrain(cell as u32)
+                        .unwrap_or(hover_height)
+                } else {
+                    pipeline.global_noise_data
+                        [(pipeline.start_idx_height_adj_noise + cell) as usize]
+                };
+                hover_key = key;
+            }
+            let curr_cell_height_label = helpers::round_to(hover_height, 2).to_string();
             let label = cell.to_string();
             let advance = 0.56 * HOVER_TEXT_SCALE * label.len() as f32;
             let x = (window.width() as f32 - advance - 18.0).max(8.0);
