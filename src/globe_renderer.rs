@@ -170,7 +170,7 @@ impl<'a> Camera3d for GlobeCamera<'a> {
             None
         };
         let mut view = self.view.borrow_mut();
-        sync_view(&mut view, eye, self.pipeline);
+        sync_view(&mut view, eye, self.pipeline, self.dragging);
         sync_hover(&mut view, pick, self.pipeline);
     }
 
@@ -681,10 +681,18 @@ fn sync_hover(
     view.hover_cell = pick.and_then(|(origin, dir)| hovered_hex(view, origin, dir, pipeline));
 }
 
-fn sync_view(view: &mut LiveView, eye: Vec3, pipeline: &HexWorldPipelineRenderStruct) {
+fn sync_view(
+    view: &mut LiveView,
+    eye: Vec3,
+    pipeline: &HexWorldPipelineRenderStruct,
+    dragging: bool,
+) {
     let LiveView { rig, kind, .. } = view;
     if let ActiveView::Hex(chunks) = kind {
         cull_hex_chunks(chunks, eye, rig.rotation());
+        if dragging {
+            return;
+        }
         let material = chunks.material.clone();
         if let Some(lod) = &mut chunks.detail {
             sync_detail_lod(lod, rig, pipeline, globe_radius(pipeline), &material);
