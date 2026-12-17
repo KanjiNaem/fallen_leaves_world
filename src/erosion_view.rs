@@ -1,6 +1,5 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
 
 use kiss3d::camera::Camera3d;
 use kiss3d::context::Context;
@@ -61,8 +60,6 @@ struct ObjectUniforms {
 struct HeightGpuData {
     object_buffer: wgpu::Buffer,
     object_bind_group: wgpu::BindGroup,
-    texture_bind_group: Option<wgpu::BindGroup>,
-    texture_ptr: usize,
 }
 
 impl GpuData for HeightGpuData {
@@ -81,7 +78,6 @@ struct ErosionHeightMaterial {
     frame_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
     pbr_bind_group: wgpu::BindGroup,
-    texture_layout: wgpu::BindGroupLayout,
     object_layout: wgpu::BindGroupLayout,
     world_height: f32,
     water_frac: f32,
@@ -161,27 +157,6 @@ impl ErosionHeightMaterial {
             label: Some("erosion_view_object"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, false)],
         });
-        let texture_layout = ctxt.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("erosion_view_ramp"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
         let pbr_layout = ctxt.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("erosion_view_pbr"),
             entries: &[
@@ -202,7 +177,6 @@ impl ErosionHeightMaterial {
             bind_group_layouts: &[
                 Some(&frame_layout),
                 Some(&object_layout),
-                Some(&texture_layout),
                 Some(&pbr_layout),
             ],
             immediate_size: 0,
@@ -331,7 +305,6 @@ impl ErosionHeightMaterial {
             frame_buffer,
             frame_bind_group,
             pbr_bind_group,
-            texture_layout,
             object_layout,
             world_height,
             water_frac,
@@ -361,8 +334,6 @@ impl Material3d for ErosionHeightMaterial {
         Box::new(HeightGpuData {
             object_buffer,
             object_bind_group,
-            texture_bind_group: None,
-            texture_ptr: 0,
         })
     }
 
@@ -487,27 +458,6 @@ impl Material3d for ErosionHeightMaterial {
             .as_any_mut()
             .downcast_mut::<HeightGpuData>()
             .expect("erosion view gpu data");
-        let texture_ptr = Arc::as_ptr(data.texture()) as usize;
-        if gpu_data.texture_bind_group.is_none() || gpu_data.texture_ptr != texture_ptr {
-            let texture = data.texture();
-            gpu_data.texture_bind_group = Some(Context::get().create_bind_group(
-                &wgpu::BindGroupDescriptor {
-                    label: Some("erosion_view_ramp"),
-                    layout: &self.texture_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&texture.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&texture.sampler),
-                        },
-                    ],
-                },
-            ));
-            gpu_data.texture_ptr = texture_ptr;
-        }
 
         mesh.coords().write().unwrap().load_to_gpu();
         mesh.uvs().write().unwrap().load_to_gpu();
@@ -537,8 +487,7 @@ impl Material3d for ErosionHeightMaterial {
         render_pass.set_pipeline(pipeline);
         render_pass.set_bind_group(0, &self.frame_bind_group, &[]);
         render_pass.set_bind_group(1, &gpu_data.object_bind_group, &[]);
-        render_pass.set_bind_group(2, gpu_data.texture_bind_group.as_ref().unwrap(), &[]);
-        render_pass.set_bind_group(3, &self.pbr_bind_group, &[]);
+        render_pass.set_bind_group(2, &self.pbr_bind_group, &[]);
         render_pass.set_vertex_buffer(0, coords_buf.slice(..));
         render_pass.set_vertex_buffer(1, uvs_buf.slice(..));
         render_pass.set_vertex_buffer(2, normals_buf.slice(..));

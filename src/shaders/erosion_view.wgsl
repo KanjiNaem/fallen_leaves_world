@@ -61,31 +61,25 @@ struct ObjectUniforms {
 @group(1) @binding(0)
 var<uniform> object: ObjectUniforms;
 
-// albedo texture/ sampler
-@group(2) @binding(0)
-var t_diffuse: texture_2d<f32>;
-@group(2) @binding(1)
-var s_diffuse: sampler;
-
 // texture maps
-@group(3) @binding(0)
+@group(2) @binding(0)
 var t_normal: texture_2d<f32>;
-@group(3) @binding(1)
+@group(2) @binding(1)
 var s_normal: sampler;
-@group(3) @binding(2)
+@group(2) @binding(2)
 var t_metallic_roughness: texture_2d<f32>;
-@group(3) @binding(3)
+@group(2) @binding(3)
 var s_metallic_roughness: sampler;
-@group(3) @binding(4)
+@group(2) @binding(4)
 var t_ao: texture_2d<f32>;
-@group(3) @binding(5)
+@group(2) @binding(5)
 var s_ao: sampler;
-@group(3) @binding(6)
+@group(2) @binding(6)
 var t_emissive: texture_2d<f32>;
-@group(3) @binding(7)
+@group(2) @binding(7)
 var s_emissive: sampler;
-@group(3) @binding(8) var<storage, read> cells_a: array<Cell>;
-@group(3) @binding(9) var<storage, read> cells_b: array<Cell>;
+@group(2) @binding(8) var<storage, read> cells_a: array<Cell>;
+@group(2) @binding(9) var<storage, read> cells_b: array<Cell>;
 
 // vert in
 struct VertexInput {
@@ -233,16 +227,22 @@ fn height_ramp(height_u: f32) -> vec3<f32> {
     let c2 = srgb_byte(232.0, 122.0, 28.0);
     let c3 = srgb_byte(196.0, 36.0, 28.0);
     let c4 = srgb_byte(110.0, 16.0, 16.0);
-    if (land < 0.22) {
-        return lerp_byte(c0, c1, land / 0.22);
+    // if (land < 0.22) {
+    //     return lerp_byte(c0, c1, land / 0.22);
+    // }
+    // if (land < 0.48) {
+    //     return lerp_byte(c1, c2, (land - 0.22) / 0.26);
+    // }
+    // if (land < 0.74) {
+    //     return lerp_byte(c2, c3, (land - 0.48) / 0.26);
+    // }
+    // return lerp_byte(c3, c4, (land - 0.74) / 0.26);
+
+    if (land > 1.0) {
+        return srgb_byte(255.0, 0.0, 0.0);
     }
-    if (land < 0.48) {
-        return lerp_byte(c1, c2, (land - 0.22) / 0.26);
-    }
-    if (land < 0.74) {
-        return lerp_byte(c2, c3, (land - 0.48) / 0.26);
-    }
-    return lerp_byte(c3, c4, (land - 0.74) / 0.26);
+    
+    return srgb_byte(255.0, 255.0, 255.0) * height_u;
 }
 
 // frag shader 

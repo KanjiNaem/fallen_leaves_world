@@ -1,7 +1,5 @@
-use image::{DynamicImage, ImageBuffer, Rgb};
 use kiss3d::glamx::Mat4;
 use kiss3d::prelude::*;
-use kiss3d::resource::TextureManager;
 use kiss3d::resource::vertex_index::VertexIndex;
 
 use crate::erosion_view::ErosionDraw;
@@ -9,7 +7,6 @@ use crate::helpers;
 use crate::hydro_erosion;
 use crate::worldgen_pipeline::HexWorldPipelineRenderStruct;
 
-const HEIGHT_RAMP_TEX: &str = "hex_height_ramp";
 const HEX_FAN_MAX_WS: i32 = 200;
 const DETAIL_HEX_RADIUS: i32 = 150;
 const DETAIL_SHELL: f32 = 1.0002;
@@ -203,7 +200,6 @@ fn style_hex_node(node: &mut SceneNode3d, material: &Rc<RefCell<Box<dyn Material
         .set_metallic(0.0)
         .set_roughness(0.92)
         .enable_backface_culling(true)
-        .set_texture_with_name(HEIGHT_RAMP_TEX)
         .set_material(material.clone());
 }
 
@@ -272,55 +268,6 @@ fn spawn_chunk_nodes(
         detail: None,
         material,
     }
-}
-
-fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
-    let t = t.clamp(0.0, 1.0);
-    [
-        (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t).round() as u8,
-        (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t).round() as u8,
-        (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t).round() as u8,
-    ]
-}
-
-fn sample_stops(stops: &[(f32, [u8; 3])], t: f32) -> [u8; 3] {
-    let t = t.clamp(0.0, 1.0);
-    let mut i = 0;
-    while i + 1 < stops.len() && t > stops[i + 1].0 {
-        i += 1;
-    }
-    let (t0, c0) = stops[i];
-    let (t1, c1) = stops[i + 1];
-    let span = (t1 - t0).max(1.0e-5);
-    lerp_rgb(c0, c1, (t - t0) / span)
-}
-
-fn height_ramp_image(world_height: f32, water_lvl: i32) -> DynamicImage {
-    let water = if world_height > 0.0 {
-        (water_lvl as f32 / world_height).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let land_span = (1.0 - water).max(1.0e-5);
-    let deep = [8u8, 30, 78];
-    let shallow = [96u8, 186, 235];
-    let land = [
-        (0.00, [34u8, 160, 55]),
-        (0.22, [16u8, 88, 38]),
-        (0.48, [232u8, 122, 28]),
-        (0.74, [196u8, 36, 28]),
-        (1.00, [110u8, 16, 16]),
-    ];
-    DynamicImage::ImageRgb8(ImageBuffer::from_fn(256, 1, |x, _| {
-        let u = x as f32 / 255.0;
-        let rgb = if water >= 1.0 || u < water {
-            let t = if water > 0.0 { (u / water).min(1.0) } else { 1.0 };
-            lerp_rgb(deep, shallow, t)
-        } else {
-            sample_stops(&land, ((u - water) / land_span).clamp(0.0, 1.0))
-        };
-        Rgb(rgb)
-    }))
 }
 
 fn push_gpu_mesh(
@@ -583,13 +530,6 @@ fn spawn_hex_globe_view(
     material: Rc<RefCell<Box<dyn Material3d>>>,
 ) -> HexChunks {
     let radius = globe_radius(pipeline);
-    TextureManager::get_global_manager(|tm| {
-        tm.add_image(
-            height_ramp_image(pipeline.world_height, pipeline.water_lvl),
-            HEIGHT_RAMP_TEX,
-        );
-    });
-
     let mut cell_face = vec![0u8; pipeline.n as usize];
     helpers::gen_cell_ico_face_data(&mut cell_face, pipeline.n, pipeline.ws);
     let meshes = if pipeline.ws <= HEX_FAN_MAX_WS {
@@ -732,10 +672,10 @@ pub async fn render_hex_pipeline(pipeline: &HexWorldPipelineRenderStruct) {
     let mut window = Window::new("globe_render").await;
     let mut erosion = hydro_erosion::create_erosion_buffers(pipeline);
     let draw = ErosionDraw::new(
-        [&erosion.terrain_copy.cells[0], &erosion.terrain_copy.cells[1]],
+        [&erosion.cells[0], &erosion.cells[1]],
         pipeline.world_height,
         pipeline.water_lvl,
-        erosion.terrain_copy.latest_slot(),
+        erosion.latest_slot(),
     );
     let height_material = draw.material();
     let mut erode = false;
@@ -772,29 +712,27 @@ pub async fn render_hex_pipeline(pipeline: &HexWorldPipelineRenderStruct) {
                     *view.borrow_mut() = open_view(&mut scene, render_mode, pipeline, &height_material);
                 }
                 WindowEvent::Key(Key::E, Action::Press, _) => erode = !erode,
-                WindowEvent::Key(Key::Space, Action::Press, _) => erosion.terrain_copy.step(),
+                WindowEvent::Key(Key::Space, Action::Press, _) => erosion.step(),
                 WindowEvent::Key(Key::H, Action::Press, _) => draw.toggle_source(),
                 _ => {}
             }
         }
         if erode {
-            erosion.terrain_copy.step();
+            erosion.step();
         }
-        draw.set_latest_slot(erosion.terrain_copy.latest_slot());
+        draw.set_latest_slot(erosion.latest_slot());
         let mode = if draw.showing_erosion() { "erosion" } else { "noise" };
-        let steps = format!("steps {}  {mode}", erosion.terrain_copy.steps);
+        let steps = format!("steps {}  {mode}", erosion.steps);
         window.draw_text(&steps, Vec2::new(16.0, 16.0), HOVER_TEXT_SCALE, &font, WHITE);
         if let Some(cell) = view.borrow().hover_cell {
             let rot = view.borrow().rig.rotation();
             let boundary = hex_boundary(pipeline, cell, rot);
             window.draw_polyline(&boundary);
             let erosion_on = draw.showing_erosion();
-            let key = (cell, erosion.terrain_copy.steps, erosion_on);
+            let key = (cell, erosion.steps, erosion_on);
             if key != hover_key {
                 hover_height = if erosion_on {
-                    erosion
-                        .terrain_copy
-                        .read_terrain(cell as u32)
+                    erosion.read_terrain(cell as u32)
                         .unwrap_or(hover_height)
                 } else {
                     pipeline.global_noise_data

@@ -175,60 +175,6 @@ fn fbm_at(
     sum
 }
 
-pub fn gen_octaved_simplex(
-    data: &mut [f32],
-    pos: &[f32],
-    ws: i32,
-    master_seed: u64,
-    octaves: i32,
-    frequency: f32,
-    attenuation: f32,
-    amplitude: f32,
-    warp_octaves: i32,
-    warp_frequency: f32,
-    warp_amplitude: f32,
-    data_start_idx: i32,
-    data_end_idx: i32,
-) -> () {
-    let n_cells = 10 * ws * ws + 2;
-    debug_assert_eq!(pos.len(), (n_cells * 3) as usize);
-    let mut rng_from_seed = Clcg::new(master_seed);
-    let warp_octaves = warp_octaves.max(0) as usize;
-    let octaves = octaves.max(0) as usize;
-    let warp_seeds = take_seeds(&mut rng_from_seed, warp_octaves * 3);
-    let octave_seeds = take_seeds(&mut rng_from_seed, octaves);
-    let n = n_cells as usize;
-    let start = data_start_idx as usize;
-    let end = data_end_idx as usize;
-    if n == 0 || start + n - 1 > end || start + n > data.len() {
-        panic!(
-            "gen_octaved_simplex tried to enter data at pos: {}, when it should only enter data until pos: {}",
-            start + n.saturating_sub(1),
-            data_end_idx
-        );
-    }
-    let out = &mut data[start..start + n];
-
-    out.par_chunks_mut(CELL_CHUNK)
-        .zip(pos.par_chunks(CELL_CHUNK * 3))
-        .for_each(|(out_chunk, pos_chunk)| {
-            for (i, sample) in out_chunk.iter_mut().enumerate() {
-                let o = i * 3;
-                let (px, py, pz) = warped_unit(
-                    pos_chunk[o],
-                    pos_chunk[o + 1],
-                    pos_chunk[o + 2],
-                    &warp_seeds,
-                    warp_octaves,
-                    warp_frequency,
-                    warp_amplitude,
-                );
-                *sample += fbm_at(px, py, pz, frequency, attenuation, amplitude, &octave_seeds);
-            }
-        });
-    ()
-}
-
 pub fn gen_continent_field(
     data: &mut [f32],
     pos: &[f32],

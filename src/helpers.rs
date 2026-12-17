@@ -307,13 +307,6 @@ fn sort_ring_angular_soa(pos: &[f32], center_idx: i32, n_ids: &mut [i32]) {
     });
 }
 
-pub fn cell_pos_on_sphere(idx: i32, ws: i32) -> [f32; 3] {
-    let ico = ico_positions();
-    let faces = ico_faces();
-    let edges = ico_edges();
-    pos_from_raw(idx_to_raw(idx, ws), ws, &ico, &faces, &edges)
-}
-
 fn ico_face_of_raw(
     raw: i32,
     ws: i32,
@@ -574,23 +567,6 @@ pub fn gen_neighbor_id_and_cnt_data(
     }
     write_boundary_neighbors(neighbor_ids, neighbor_cnt, ws, &faces, &edges);
     sort_neighbor_rings(neighbor_ids, neighbor_cnt, unit_cell_pos);
-}
-
-pub fn vec_to_cell_idx(x: f32, y: f32, z: f32, pos: &[f32], n: i32) -> i32 {
-    debug_assert_eq!(pos.len(), (n * 3) as usize);
-    let point = normalize_vec3([x, y, z]);
-    let mut best = 0i32;
-    let mut best_d = f32::MAX;
-    for idx in 0..n {
-        let p = read_pos_xyz(pos, idx);
-        let d = sub_vec3(point, p);
-        let d2 = dot_vec3(d, d);
-        if d2 < best_d {
-            best_d = d2;
-            best = idx;
-        }
-    }
-    best
 }
 
 fn bary_weights(c0: [f32; 3], c1: [f32; 3], c2: [f32; 3], p: [f32; 3]) -> Option<[f32; 3]> {
