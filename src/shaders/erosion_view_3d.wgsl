@@ -1,3 +1,4 @@
+// raised hex surface: vertices leave the sphere by terrain height above sea, and the fragment lights that surface
 const PI: f32 = 3.14159265359;
 
 const LIGHT_TYPE_POINT: u32 = 0u;
@@ -61,25 +62,31 @@ struct ObjectUniforms {
 @group(1) @binding(0)
 var<uniform> object: ObjectUniforms;
 
-// texture maps
+// albedo texture/ sampler
 @group(2) @binding(0)
-var t_normal: texture_2d<f32>;
+var t_diffuse: texture_2d<f32>;
 @group(2) @binding(1)
+var s_diffuse: sampler;
+
+// texture maps
+@group(3) @binding(0)
+var t_normal: texture_2d<f32>;
+@group(3) @binding(1)
 var s_normal: sampler;
-@group(2) @binding(2)
+@group(3) @binding(2)
 var t_metallic_roughness: texture_2d<f32>;
-@group(2) @binding(3)
+@group(3) @binding(3)
 var s_metallic_roughness: sampler;
-@group(2) @binding(4)
+@group(3) @binding(4)
 var t_ao: texture_2d<f32>;
-@group(2) @binding(5)
+@group(3) @binding(5)
 var s_ao: sampler;
-@group(2) @binding(6)
+@group(3) @binding(6)
 var t_emissive: texture_2d<f32>;
-@group(2) @binding(7)
+@group(3) @binding(7)
 var s_emissive: sampler;
-@group(2) @binding(8) var<storage, read> cells_a: array<Cell>;
-@group(2) @binding(9) var<storage, read> cells_b: array<Cell>;
+@group(3) @binding(8) var<storage, read> cells_a: array<Cell>;
+@group(3) @binding(9) var<storage, read> cells_b: array<Cell>;
 
 // vert in
 struct VertexInput {
@@ -164,13 +171,24 @@ fn calculate_spot_attenuation(
     return angular_attenuation * angular_attenuation * dist_attenuation;
 }
 
+// unit sphere rise per height unit above sea;; mean chord 0.0024 / p90 land slope 13.8 per chord, so p90 slopes stand at 45 degrees
+const EXAGGERATION: f32 = 0.000174;
+
+fn surface_height(tex_coord: vec2<f32>) -> f32 {
+    let cell = u32(tex_coord.y);
+    if (frame.show_erosion != 0u && cell < arrayLength(&cells_a)) {
+        return select(cells_a[cell].terrain, cells_b[cell].terrain, frame.latest_slot == 1u);
+    }
+    return tex_coord.x * frame.world_height;
+}
+
 // vert shader
 
 @vertex
 fn vs_main(vertex: VertexInput) -> VertexOutput {
     var out: VertexOutput;
 
-    let scaled_pos = object.scale * vertex.position;
+    let scaled_pos = object.scale * (vertex.position * (1.0 + EXAGGERATION * max(surface_height(vertex.tex_coord) - frame.water_frac * frame.world_height, 0.0)));
     let world_pos = object.transform * vec4<f32>(scaled_pos, 1.0);
 
     out.clip_position = frame.proj * frame.view * world_pos;
@@ -196,53 +214,18 @@ fn vs_main(vertex: VertexInput) -> VertexOutput {
     return out;
 }
 
-fn srgb_channel(c: f32) -> f32 {
-    if (c <= 0.04045) {
-        return c / 12.92;
+// kiss3d picks a non srgb surface, so lit linear color is encoded here
+fn srgb_encode(c: f32) -> f32 {
+    if (c <= 0.0031308) {
+        return c * 12.92;
     }
-    return pow((c + 0.055) / 1.055, 2.4);
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
 }
 
-fn srgb_byte(r: f32, g: f32, b: f32) -> vec3<f32> {
-    let c = vec3<f32>(r, g, b) / 255.0;
-    return vec3<f32>(srgb_channel(c.r), srgb_channel(c.g), srgb_channel(c.b));
-}
-
-fn lerp_byte(a: vec3<f32>, b: vec3<f32>, t: f32) -> vec3<f32> {
-    return a + (b - a) * clamp(t, 0.0, 1.0);
-}
-
+// the hex nodes carry the ramp image (globe_renderer height_ramp_image);; texel x holds u = x / (width - 1), srgb decoded on load
 fn height_ramp(height_u: f32) -> vec3<f32> {
-    let u = clamp(height_u, 0.0, 1.0);
-    let water = frame.water_frac;
-    let deep = srgb_byte(8.0, 30.0, 78.0);
-    let shallow = srgb_byte(96.0, 186.0, 235.0);
-    if (water >= 1.0 || u < water) {
-        let t = select(1.0, min(u / max(water, 0.00001), 1.0), water > 0.0);
-        return lerp_byte(deep, shallow, t);
-    }
-    let land = clamp((u - water) / max(1.0 - water, 0.00001), 0.0, 1.0);
-    let c0 = srgb_byte(34.0, 160.0, 55.0);
-    let c1 = srgb_byte(16.0, 88.0, 38.0);
-    let c2 = srgb_byte(232.0, 122.0, 28.0);
-    let c3 = srgb_byte(196.0, 36.0, 28.0);
-    let c4 = srgb_byte(110.0, 16.0, 16.0);
-    // if (land < 0.22) {
-    //     return lerp_byte(c0, c1, land / 0.22);
-    // }
-    // if (land < 0.48) {
-    //     return lerp_byte(c1, c2, (land - 0.22) / 0.26);
-    // }
-    // if (land < 0.74) {
-    //     return lerp_byte(c2, c3, (land - 0.48) / 0.26);
-    // }
-    // return lerp_byte(c3, c4, (land - 0.74) / 0.26);
-
-    if (land > 1.0) {
-        return srgb_byte(255.0, 0.0, 0.0);
-    }
-    
-    return srgb_byte(255.0, 255.0, 255.0) * height_u;
+    let last = f32(textureDimensions(t_diffuse).x - 1u);
+    return textureLoad(t_diffuse, vec2<i32>(i32(round(clamp(height_u, 0.0, 1.0) * last)), 0), 0).rgb;
 }
 
 // frag shader 
@@ -266,7 +249,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // clamp roughness prevents artifacts
     roughness = clamp(roughness, 0.04, 1.0);
 
-    var N = normalize(in.world_normal);
+    var N = normalize(cross(dpdx(in.world_pos), dpdy(in.world_pos)));
+    N = N * sign(dot(N, in.world_pos));
 
     if object.has_normal_map > 0.5 {
         let normal_sample = textureSample(t_normal, s_normal, in.tex_coord).rgb;
@@ -382,5 +366,6 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let ambient = vec3<f32>(frame.ambient_intensity) * albedo * ao;
     var color = ambient + Lo + emissive;
+    color = vec3<f32>(srgb_encode(color.r), srgb_encode(color.g), srgb_encode(color.b));
     return vec4<f32>(color, albedo_tex.a);
 }

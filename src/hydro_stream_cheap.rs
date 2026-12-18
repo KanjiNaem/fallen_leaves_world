@@ -1,0 +1,120 @@
+// (cordonnier et al. 2016)
+// (barnes 2014) drainage tree by priority flood from coast
+// h = (h + uplift + f * h_receiver) / (1 + f), f = K_DT * sqrt(area) / chord;; m = 0.5, n = 1, so units cancel
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+// k * dt = 1.5e-6 / y * 2.5e5 y;; sets how fast the tree settles, not its shape
+const K_DT: f32 = 0.375;
+// u * dt at the highest cell = 5e-4 m / y * 2.5e5 y = 125 m at 10 m per height unit, world_height 500
+const UPLIFT_PER_ITER: f32 = 12.5;
+// tan 30 deg * 500 m chord / 10 m per height unit at ws 500 and world_height 500
+const SLOPE_CAP: f32 = 28.87;
+// settles within 100 iterations
+pub const STREAM_POWER_ITERS: usize = 100;
+// receive settle early:: reroute every iteration for first 10;; then every 10th
+const REROUTE_ALWAYS: usize = 10;
+const REROUTE_EVERY: usize = 10;
+// sqrt(3) / 2;; hex cells area in mean chords squared
+const HEX_AREA: f32 = 0.866025403784;
+
+pub struct StreamPower {
+    sea_level: f32,
+    sea: Vec<bool>,
+    uplift: Vec<f32>,
+    slope_cap: f32,
+    order: Vec<usize>,
+    recv_slot: Vec<u32>,
+    area: Vec<f32>,
+    pub iter: usize,
+}
+
+impl StreamPower {
+    pub fn new(terrain: &[f32], sea_level: f32, world_height: f32, ws: i32) -> Self {
+        let n = terrain.len();
+        let top = terrain.iter().cloned().fold(sea_level, f32::max);
+        let lift = UPLIFT_PER_ITER * world_height / 500.0 / (top - sea_level);
+        Self {
+            sea_level,
+            sea: terrain.iter().map(|&h| h <= sea_level).collect(),
+            uplift: terrain
+                .iter()
+                .map(|&h| lift * (h - sea_level).max(0.0))
+                .collect(),
+            slope_cap: SLOPE_CAP * world_height / 500.0 * 500.0 / ws as f32,
+            order: Vec::with_capacity(n),
+            recv_slot: vec![0u32; n],
+            area: vec![1.0f32; n],
+            iter: 0,
+        }
+    }
+
+    pub fn done(&self) -> bool {
+        self.iter >= STREAM_POWER_ITERS
+    }
+
+    pub fn step(
+        &mut self,
+        terrain: &mut [f32],
+        neighbor_ids: &[i32],
+        reverse_slot: &[u32],
+        pipe_length: &[f32],
+    ) {
+        let n = terrain.len();
+        let sea_level = self.sea_level;
+        let slope_cap = self.slope_cap;
+        let sea = &self.sea;
+        let uplift =  &self.uplift;
+        let order = &mut self.order;
+        let recv_slot = &mut self.recv_slot;
+        let area = &mut self.area;
+        if self.iter < REROUTE_ALWAYS || self.iter % REROUTE_EVERY == 0 {
+            let mut seen = sea.clone();
+            let mut heap = BinaryHeap::new();
+            let key = |h: f32| ((h - sea_level).max(0.0) as f64 * 1e4) as u64;
+            order.clear();
+            for c in (0..n).filter(|&c| !sea[c]) {
+                for slot in (0..6).filter(|&s| neighbor_ids[c * 6 + s] >= 0) {
+                    if sea[neighbor_ids[c * 6 + slot] as usize] && !seen[c] {
+                        seen[c] = true;
+                        recv_slot[c] = slot as u32;
+                        heap.push(Reverse((key(terrain[c]), c)));
+                    }
+                }
+            }
+
+            while let Some(Reverse((level, c))) = heap.pop() {
+                order.push(c);
+                for slot in (0..6).filter(|&s| neighbor_ids[c * 6 + s] >= 0) {
+                    let nb = neighbor_ids[c * 6 + slot] as usize;
+                    if !seen[nb] {
+                        seen[nb] = true;
+                        recv_slot[nb] = reverse_slot[c * 6 + slot];
+                        heap.push(Reverse((level.max(key(terrain[nb])), nb)));
+                    }
+                }
+            }
+
+            area.iter_mut().for_each(|a| *a = 1.0);
+            for &c in order.iter().rev() {
+                let r = neighbor_ids[c * 6 + recv_slot[c] as usize] as usize;
+                if !sea[r] {
+                    area[r] += area[c];
+                }
+            }
+
+        }
+        
+        for &c in order.iter() {
+            let edge = c * 6 + recv_slot[c] as usize;
+            let chord = pipe_length[edge];
+            let receiver = terrain[neighbor_ids[edge] as usize].max(sea_level);
+            let f = K_DT * (HEX_AREA * area[c]).sqrt() / chord;
+            let lifted = (terrain[c] + uplift[c] + f * receiver) / (1.0 + f);
+            terrain[c] = lifted.min(receiver + slope_cap * chord).max(sea_level);
+        }
+        
+        self.iter += 1;
+    }
+}

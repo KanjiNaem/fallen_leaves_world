@@ -1,10 +1,15 @@
 use kiss3d::context::Context;
 use wgpu::util::DeviceExt;
 
-use crate::helpers::{edge_tangent, read_pos_xyz, tangent_basis};
+#[allow(unused_imports)]
+use crate::helpers::{dot_vec3, edge_tangent, read_pos_xyz, scale_vec3, sub_vec3, tangent_basis};
+use crate::hydro_stream_cheap::StreamPower;
 use crate::worldgen_pipeline::HexWorldPipelineRenderStruct;
 
+const MISSING_SLOT: u32 = u32::MAX;
 const COPY_WORKGROUP: u32 = 64;
+// wgpu default max_compute_workgroups_per_dimension
+const MAX_GROUPS_X: u32 = 65535;
 const COPY_TERRAIN_WGSL: &str = include_str!("shaders/copy_terrain.wgsl");
 
 #[repr(C)]
@@ -17,8 +22,28 @@ struct GpuCell {
     flux: [f32; 6],
 }
 
+pub struct ErosionStateBuffers {
+    pub terrain: wgpu::Buffer,
+    pub water: wgpu::Buffer,
+    pub sediment: wgpu::Buffer,
+    pub hardness: wgpu::Buffer,
+    pub flux: wgpu::Buffer,
+}
+
+pub struct ErosionBuffers {
+    pub neighbor_ids: wgpu::Buffer,
+    pub neighbor_cnt: wgpu::Buffer,
+    pub reverse_slot: wgpu::Buffer,
+    pub pipe_length: wgpu::Buffer,
+    pub state: [ErosionStateBuffers; 2],
+    pub terrain_copy: TerrainCopy,
+    pub stream: StreamPower,
+    host: ErosionHost,
+}
+
 pub struct TerrainCopy {
     pub pipeline: wgpu::ComputePipeline,
+    pub gather: wgpu::ComputePipeline,
     pub bind_groups: [wgpu::BindGroup; 2],
     pub cell_count: u32,
     pub cells: [wgpu::Buffer; 2],
@@ -31,8 +56,10 @@ pub struct TerrainCopy {
 }
 
 struct ErosionHost {
+    neighbor_ids: Vec<i32>,
+    neighbor_cnt: Vec<u32>,
+    reverse_slot: Vec<u32>,
     pipe_length: Vec<f32>,
-    pipe_tangent: Vec<f32>,
     terrain: Vec<f32>,
     water: Vec<f32>,
     sediment: Vec<f32>,
@@ -40,27 +67,37 @@ struct ErosionHost {
     flux: Vec<f32>,
 }
 
-pub fn create_erosion_buffers(pipeline: &HexWorldPipelineRenderStruct) -> TerrainCopy {
+pub fn create_erosion_buffers(pipeline: &HexWorldPipelineRenderStruct) -> ErosionBuffers {
     let host = build_erosion_host(pipeline);
     let context = Context::get();
     let device = &context.device;
     let static_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+    let state = [
+        upload_state(device, "a", &host),
+        upload_state(device, "b", &host),
+    ];
     let neighbor_ids = upload(
         device,
         "erosion_neighbor_ids",
-        &pipeline.neighbor_ids,
+        &host.neighbor_ids,
+        static_usage,
+    );
+    let neighbor_cnt = upload(
+        device,
+        "erosion_neighbor_cnt",
+        &host.neighbor_cnt,
+        static_usage,
+    );
+    let reverse_slot = upload(
+        device,
+        "erosion_reverse_slot",
+        &host.reverse_slot,
         static_usage,
     );
     let pipe_length = upload(
         device,
         "erosion_pipe_length",
         &host.pipe_length,
-        static_usage,
-    );
-    let pipe_tangent = upload(
-        device,
-        "erosion_pipe_tangent",
-        &host.pipe_tangent,
         static_usage,
     );
     let cell_usage = static_usage | wgpu::BufferUsages::COPY_SRC;
@@ -74,19 +111,54 @@ pub fn create_erosion_buffers(pipeline: &HexWorldPipelineRenderStruct) -> Terrai
         cells,
         &neighbor_ids,
         &pipe_length,
-        &pipe_tangent,
+        &reverse_slot,
         host.terrain.len() as u32,
         pipeline.water_lvl as f32,
     );
-    let mut terrain_copy = terrain_copy;
-    check_terrain_copy(device, &context.queue, &terrain_copy);
+    let stream = StreamPower::new(
+        &host.terrain,
+        pipeline.water_lvl as f32,
+        pipeline.world_height,
+        pipeline.ws,
+    );
+    let mut buffers = ErosionBuffers {
+        neighbor_ids,
+        neighbor_cnt,
+        reverse_slot,
+        pipe_length,
+        state,
+        terrain_copy,
+        stream,
+        host,
+    };
+    check_terrain_copy(device, &context.queue, &buffers);
     // check writes slot 1;; the loaded terrain stays in slot 0 and that is what we draw
-    terrain_copy.steps = 0;
-    terrain_copy.read_slot = 0;
+    buffers.terrain_copy.steps = 0;
+    buffers.terrain_copy.read_slot = 0;
     if let Some(err) = block_on(error_scope.pop()) {
         panic!("erosion shader: {err}");
     }
-    terrain_copy
+    buffers
+}
+
+impl ErosionBuffers {
+    // stage 1 runs the stream power pass one iteration per call and shows it in the read slot;; stage 2 the pipe erosion
+    pub fn advance(&mut self) {
+        if self.stream.done() {
+            return self.terrain_copy.step();
+        }
+        let host = &mut self.host;
+        self.stream.step(
+            &mut host.terrain,
+            &host.neighbor_ids,
+            &host.reverse_slot,
+            &host.pipe_length,
+        );
+        let cells = &self.terrain_copy.cells[self.terrain_copy.read_slot];
+        Context::get()
+            .queue
+            .write_buffer(cells, 0, pod_bytes(&pack_cells(host)));
+    }
 }
 
 // shader module: compiled wgsl
@@ -99,7 +171,7 @@ impl TerrainCopy {
         cells: [wgpu::Buffer; 2],
         neighbor_ids: &wgpu::Buffer,
         pipe_length: &wgpu::Buffer,
-        pipe_tangent: &wgpu::Buffer,
+        reverse_slot: &wgpu::Buffer,
         cell_count: u32,
         sea_level: f32,
     ) -> Self {
@@ -113,8 +185,9 @@ impl TerrainCopy {
             // 1 -> dst cells
             // 2 -> neighbor ids
             // 3 -> pipe lengths
-            // 4 -> pipe tangents
+            // 4 -> reverse slots
             // 5 -> sea level
+            // 6 -> sediment leaving each cell, gathered by the second pass
             entries: &[
                 storage_entry(0, true),
                 storage_entry(1, false),
@@ -122,6 +195,7 @@ impl TerrainCopy {
                 storage_entry(3, true),
                 storage_entry(4, true),
                 uniform_entry(5),
+                storage_entry(6, false),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -137,6 +211,20 @@ impl TerrainCopy {
             compilation_options: Default::default(),
             cache: None,
         });
+        let gather = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gather_sediment"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("gather_sediment"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let carry = upload(
+            device,
+            "erosion_sediment_carry",
+            &vec![0.0f32; cell_count as usize * 2],
+            wgpu::BufferUsages::STORAGE,
+        );
         let sea_level = upload(
             device,
             "erosion_sea_level",
@@ -166,11 +254,15 @@ impl TerrainCopy {
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: pipe_tangent.as_entire_binding(),
+                        resource: reverse_slot.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
                         resource: sea_level.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: carry.as_entire_binding(),
                     },
                 ],
             })
@@ -184,6 +276,7 @@ impl TerrainCopy {
         });
         Self {
             pipeline,
+            gather,
             bind_groups: groups,
             cell_count,
             cells,
@@ -247,9 +340,14 @@ impl TerrainCopy {
             label: Some("copy_terrain"),
             timestamp_writes: None,
         });
+        // rows of at most MAX_GROUPS_X workgroups;; the shader rebuilds the cell index from both axes
+        let groups = self.cell_count.div_ceil(COPY_WORKGROUP);
+        let rows = groups.div_ceil(MAX_GROUPS_X);
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_groups[read_slot], &[]);
-        pass.dispatch_workgroups(self.cell_count.div_ceil(COPY_WORKGROUP), 1, 1);
+        pass.dispatch_workgroups(groups.div_ceil(rows), rows, 1);
+        pass.set_pipeline(&self.gather);
+        pass.dispatch_workgroups(groups.div_ceil(rows), rows, 1);
     }
 }
 
@@ -279,7 +377,7 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn check_terrain_copy(device: &wgpu::Device, queue: &wgpu::Queue, copy: &TerrainCopy) {
+fn check_terrain_copy(device: &wgpu::Device, queue: &wgpu::Queue, buffers: &ErosionBuffers) {
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("erosion_step_readback"),
         size: std::mem::size_of::<GpuCell>() as u64,
@@ -289,9 +387,9 @@ fn check_terrain_copy(device: &wgpu::Device, queue: &wgpu::Queue, copy: &Terrain
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("erosion_step"),
     });
-    copy.dispatch(&mut encoder, 0);
+    buffers.terrain_copy.dispatch(&mut encoder, 0);
     encoder.copy_buffer_to_buffer(
-        &copy.cells[1],
+        &buffers.terrain_copy.cells[1],
         0,
         &staging,
         0,
@@ -362,6 +460,38 @@ fn pack_cells(host: &ErosionHost) -> Vec<GpuCell> {
     cells
 }
 
+fn upload_state(device: &wgpu::Device, which: &str, host: &ErosionHost) -> ErosionStateBuffers {
+    let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+    let terrain_usage = usage | wgpu::BufferUsages::COPY_SRC;
+    ErosionStateBuffers {
+        terrain: upload(
+            device,
+            &format!("erosion_terrain_{which}"),
+            &host.terrain,
+            terrain_usage,
+        ),
+        water: upload(
+            device,
+            &format!("erosion_water_{which}"),
+            &host.water,
+            usage,
+        ),
+        sediment: upload(
+            device,
+            &format!("erosion_sediment_{which}"),
+            &host.sediment,
+            usage,
+        ),
+        hardness: upload(
+            device,
+            &format!("erosion_hardness_{which}"),
+            &host.hardness,
+            usage,
+        ),
+        flux: upload(device, &format!("erosion_flux_{which}"), &host.flux, usage),
+    }
+}
+
 fn upload<T: Copy>(
     device: &wgpu::Device,
     label: &str,
@@ -389,8 +519,8 @@ fn build_erosion_host(pipeline: &HexWorldPipelineRenderStruct) -> ErosionHost {
     debug_assert_eq!(pipeline.cell_unit_sphere_pos.len(), n * 3);
     debug_assert!(pipeline.global_noise_data.len() >= height_idx + n);
 
+    let mut reverse_slot = vec![MISSING_SLOT; n * 6];
     let mut pipe_length = vec![0.0; n * 6];
-    let mut pipe_tangent = vec![0.0; n * 6 * 2];
     for curr_idx in 0..n {
         let cnt = pipeline.neighbor_cnt[curr_idx] as usize;
         let center = read_pos_xyz(&pipeline.cell_unit_sphere_pos, curr_idx as i32);
@@ -401,30 +531,29 @@ fn build_erosion_host(pipeline: &HexWorldPipelineRenderStruct) -> ErosionHost {
                 continue;
             }
             let nb = nb as usize;
-            let linked = (0..pipeline.neighbor_cnt[nb] as usize)
-                .any(|s| pipeline.neighbor_ids[nb * 6 + s] == curr_idx as i32);
-            if !linked {
+            let back = (0..pipeline.neighbor_cnt[nb] as usize)
+                .find(|s| pipeline.neighbor_ids[nb * 6 + s] == curr_idx as i32);
+            let Some(back) = back else {
                 continue;
-            }
+            };
             let neighbor = read_pos_xyz(&pipeline.cell_unit_sphere_pos, nb as i32);
-            let (length, tangent) = edge_tangent(center, neighbor, tx, ty);
+            let (length, _) = edge_tangent(center, neighbor, tx, ty);
             let target_idx = curr_idx * 6 + slot;
+            reverse_slot[target_idx] = back as u32;
             pipe_length[target_idx] = length;
-            pipe_tangent[target_idx * 2] = tangent[0];
-            pipe_tangent[target_idx * 2 + 1] = tangent[1];
         }
     }
     // store chords in cell edges;; 1 is the mean spacing, matching the A=1 g=1 stand-ins
-    let mut chord_sum = 0.0f32;
+    let mut chord_sum = 0.0f64;
     let mut chord_count = 0u32;
     for length in &pipe_length {
         if *length > 0.0 {
-            chord_sum += *length;
+            chord_sum += *length as f64;
             chord_count += 1;
         }
     }
     if chord_count > 0 {
-        let mean_chord = chord_sum / chord_count as f32;
+        let mean_chord = (chord_sum / chord_count as f64) as f32;
         for length in &mut pipe_length {
             if *length > 0.0 {
                 *length /= mean_chord;
@@ -439,8 +568,10 @@ fn build_erosion_host(pipeline: &HexWorldPipelineRenderStruct) -> ErosionHost {
     }
 
     ErosionHost {
+        neighbor_ids: pipeline.neighbor_ids.clone(),
+        neighbor_cnt: pipeline.neighbor_cnt.iter().map(|c| *c as u32).collect(),
+        reverse_slot,
         pipe_length,
-        pipe_tangent,
         terrain,
         water,
         sediment: vec![0.0; n],
